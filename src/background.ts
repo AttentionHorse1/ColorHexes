@@ -17,10 +17,13 @@ import {
   POPOVER_ID,
   SETTINGS_ACTION_ID,
   type RangeDef,
+  sanitizeRanges,
+  MAX_RANGES,
 } from "./shared.ts";
 
 // Działanie wzorowane na oficjalnym rozszerzeniu "Ranges":
-//  - Naciśnięcie myszy (onToolDown) rysuje zasięgi (lokalne elementy, widoczne tylko dla Ciebie).
+//  - Naciśnięcie myszy (onToolDown) rysuje zasięgi lokalnie. Podczas przesuwania tokenu
+//    pokazujemy je również innym graczom poprzez komunikaty Broadcast.
 //  - Jeśli naciśnięto token, to jego przeciąganie jest osobną interakcją (ruch na żywo),
 //    a zasięgi zostają w miejscu startu.
 //  - Jeśli naciśnięto puste miejsce, zasięgi podążają za kursorem.
@@ -35,6 +38,10 @@ const POPOVER_URL = `${BASE}popover.html`;
 const MOVABLE_LAYERS: string[] = ["CHARACTER", "MOUNT", "PROP"];
 
 const FILL_OPACITY = 0.3;
+/** Wysyłamy jedynie parametry zasięgów, nie tysiące punktów ścieżek. */
+const SHARED_RANGE_CHANNEL = "hex-ranges.local/active-token-range-v1";
+/** Awaryjne usunięcie podglądu, jeśli nadawca utraci połączenie w trakcie przeciągania. */
+const REMOTE_TIMEOUT_MS = 90_000;
 
 type TokenInteraction = [(recipe: (item: Item) => void) => unknown, () => void];
 
@@ -62,6 +69,21 @@ let visual: Visual | null = null;
 let lastPointer: Vector2 | null = null;
 let pendingPointer: Vector2 | null = null;
 let moving: Promise<void> | null = null;
+
+/** Każdy gest ma osobny identyfikator; komunikat „koniec” usuwa tylko właściwy podgląd. */
+let activeRangeGesture: string | null = null;
+let gestureCounter = 0;
+
+interface RemoteVisual {
+  gesture: string;
+  ids: string[];
+  timeout: ReturnType<typeof setTimeout>;
+}
+const remoteVisuals = new Map<string, RemoteVisual>();
+const remotePending = new Map<string, string>();
+const remoteVersions = new Map<string, number>();
+/** Późno dostarczony początek zakończonego gestu nie może przywrócić zasięgów. */
+const endedGestures = new Set<string>();
 
 // ---------------------------------------------------------------- pomocnicze
 
@@ -148,6 +170,106 @@ async function removeLocal(ids: string[]) {
     await OBR.scene.local.deleteItems(ids);
   } catch {
     // elementy mogły już zostać usunięte
+  }
+}
+
+
+ // ---------------------------------------------------- widoczność dla pokoju
+
+/** Czyszczenie cudzych podglądów (również tych, które jeszcze się tworzą). */
+function clearRemote(sender: string) {
+  remoteVersions.set(sender, (remoteVersions.get(sender) ?? 0) + 1);
+  remotePending.delete(sender);
+  const previous = remoteVisuals.get(sender);
+  if (!previous) return;
+  remoteVisuals.delete(sender);
+  clearTimeout(previous.timeout);
+  void removeLocal(previous.ids);
+}
+
+function endSharedRange() {
+  const gesture = activeRangeGesture;
+  activeRangeGesture = null;
+  if (!gesture) return;
+  void OBR.broadcast.sendMessage(SHARED_RANGE_CHANNEL, { kind: "end", gesture })
+    .catch((error) => console.warn("[Hex Ranges] koniec podglądu", error));
+}
+
+function shareRange(
+  origin: Point, orientation: Orientation, dpi: number,
+  visibleRanges: RangeDef[], multiplier: number, unit: string
+) {
+  const gesture = `${Date.now()}-${++gestureCounter}`;
+  activeRangeGesture = gesture;
+  void OBR.broadcast.sendMessage(SHARED_RANGE_CHANNEL, {
+    kind: "start", gesture, origin, orientation, dpi,
+    ranges: visibleRanges, multiplier, unit,
+  }).catch((error) => console.warn("[Hex Ranges] udostępnianie zasięgu", error));
+}
+
+function validPoint(value: unknown): value is Point {
+  if (!value || typeof value !== "object") return false;
+  const point = value as Partial<Point>;
+  return typeof point.x === "number" && typeof point.y === "number" &&
+    Number.isFinite(point.x) && Number.isFinite(point.y) &&
+    Math.abs(point.x) < 10_000_000 && Math.abs(point.y) < 10_000_000;
+}
+
+/** Odtwarzamy u innych graczy ten sam rysunek, używając ich lokalnego renderera. */
+async function showRemote(sender: string, raw: Record<string, unknown>) {
+  if (typeof raw.gesture !== "string" || raw.gesture.length > 100 || !raw.gesture ||
+    !validPoint(raw.origin) ||
+    (raw.orientation !== "pointy" && raw.orientation !== "flat") ||
+    typeof raw.dpi !== "number" || !Number.isFinite(raw.dpi) || raw.dpi <= 0 || raw.dpi > 4096 ||
+    !Array.isArray(raw.ranges) || raw.ranges.length > MAX_RANGES) return;
+  const gesture = raw.gesture;
+  if (endedGestures.has(`${sender}:${gesture}`)) return;
+
+  clearRemote(sender);
+  const ticket = remoteVersions.get(sender)!;
+  remotePending.set(sender, gesture);
+  const origin = raw.origin;
+  const orientation = raw.orientation;
+  const dpi = raw.dpi;
+  const visibleRanges = sanitizeRanges(raw.ranges).filter((range) => range.visible);
+  const multiplier = typeof raw.multiplier === "number" && Number.isFinite(raw.multiplier)
+    ? raw.multiplier : 1;
+  const unit = typeof raw.unit === "string" ? raw.unit.slice(0, 20) : "";
+  const distanceText = (cells: number) => `${Math.round(cells * multiplier * 100) / 100}${unit}`;
+  const { items } = buildRangeItems(origin, orientation, dpi, visibleRanges, distanceText);
+  const ids = items.map((item) => item.id);
+  try {
+    await OBR.scene.local.addItems(items);
+    if (remoteVersions.get(sender) !== ticket ||
+      remotePending.get(sender) !== gesture ||
+      endedGestures.has(`${sender}:${gesture}`)) {
+      await removeLocal(ids);
+      return;
+    }
+    remotePending.delete(sender);
+    remoteVisuals.set(sender, {
+      gesture, ids,
+      timeout: setTimeout(() => clearRemote(sender), REMOTE_TIMEOUT_MS),
+    });
+  } catch (error) {
+    console.warn("[Hex Ranges] rysowanie cudzego zasięgu", error);
+    if (remoteVersions.get(sender) === ticket) remotePending.delete(sender);
+  }
+}
+
+function onSharedRange(sender: string, data: unknown) {
+  if (!data || typeof data !== "object") return;
+  const message = data as Record<string, unknown>;
+  if (message.kind === "start") {
+    void showRemote(sender, message).catch(console.error);
+  } else if (message.kind === "end" && typeof message.gesture === "string") {
+    const gesture = message.gesture;
+    const key = `${sender}:${gesture}`;
+    endedGestures.add(key);
+    setTimeout(() => endedGestures.delete(key), REMOTE_TIMEOUT_MS);
+    if (remotePending.get(sender) === gesture || remoteVisuals.get(sender)?.gesture === gesture) {
+      clearRemote(sender);
+    }
   }
 }
 
@@ -262,11 +384,12 @@ async function setupVisual(event: ToolEvent, mySession: number) {
     return `${value}${unit}`;
   };
 
+  const visibleRanges = currentRanges.filter((r) => r.visible);
   const { items, offsets } = buildRangeItems(
     origin,
     orientation,
     dpi,
-    currentRanges.filter((r) => r.visible),
+    visibleRanges,
     distanceText
   );
   const ids = items.map((i) => i.id);
@@ -277,6 +400,9 @@ async function setupVisual(event: ToolEvent, mySession: number) {
     return;
   }
   visual = { ids, offsets, origin, orientation, dpi };
+  if (downTarget && visibleRanges.length > 0) {
+    shareRange(origin, orientation, dpi, visibleRanges, multiplier, unit);
+  }
   if (lastPointer) scheduleMove(lastPointer); // nadrabiamy ruch z czasu przygotowań
 }
 
@@ -366,6 +492,7 @@ async function finalizeMove(finalPointer?: Vector2) {
 }
 
 function cleanup() {
+  endSharedRange();
   session++;
   pendingPointer = null;
 
@@ -470,6 +597,19 @@ function onDeactivate() {
 // --------------------------------------------------------------- uruchomienie
 
 OBR.onReady(() => {
+  // Każdy klient odbiera podglądy, nawet bez aktywnego trybu Measure.
+  OBR.broadcast.onMessage(SHARED_RANGE_CHANNEL, (event) => {
+    onSharedRange(event.connectionId, event.data);
+  });
+  OBR.scene.onReadyChange((ready) => {
+    if (!ready) {
+      for (const sender of [...new Set([...remoteVisuals.keys(), ...remotePending.keys()])]) {
+        clearRemote(sender);
+      }
+      cleanup();
+    }
+  });
+
   void (async () => {
     ranges = await loadRanges().catch(() => []);
     onRangesChange((next) => {
