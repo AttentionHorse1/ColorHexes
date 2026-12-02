@@ -16,7 +16,7 @@ Działa tak jak oficjalne rozszerzenie Ranges, tylko na siatce heksagonalnej.
 
 Każdy zasięg jest osobnym pierścieniem (komórki między poprzednim a tym zasięgiem), więc kolory się nie nakładają ani nie mieszają.
 Nad każdym zasięgiem jest etykieta z nazwą i odległością (liczba heksów razy skala siatki, np. 30ft).
-Zasięgi widzisz tylko Ty (elementy lokalne), a ruch tokenu widzą wszyscy. Działa tylko na scenach z siatką **Hex**;
+Podczas przeciągania tokenu **wszyscy uczestnicy z włączonym rozszerzeniem widzą te same zasięgi**. Podgląd znika po zakończeniu przeciągania i nie jest zapisywany jako element mapy. Przy przeciąganiu pustego miejsca pomiar pozostaje lokalny. Działa tylko na scenach z siatką **Hex**;
 ustawienia zapisują się w metadanych pokoju.
 
 Przeciągane są tokeny z warstw Character, Mount i Prop, które nie są zablokowane i które możesz przesuwać według uprawnień pokoju.
@@ -61,3 +61,7 @@ Po aktualizacji rozszerzenia usuń je w Owlbear i dodaj ponownie (albo odśwież
 - Maksymalnie **20 definicji zasięgów** i **4096 bajtów** ustawień w Room Metadata. Istniejące krótkie konfiguracje działają bez migracji.
 - Jeśli drugi gracz zmieni ustawienia w czasie edycji, panel zatrzyma lokalny zapis i poprosi o ponowne otwarcie. To zabezpieczenie typu *best effort*: Owlbear SDK nie zapewnia atomowej blokady zapisu Room Metadata, więc wyścigi w bardzo wąskim oknie czasowym nadal są teoretycznie możliwe.
 - Obrysy zasięgów liczone są tylko na obwodzie (O(n), zamiast sprawdzania wszystkich pól O(n²)). Wypełnienia nadal są rysowane z pojedynczych heksów, aby nie zmieniać wyglądu. Duże zasięgi mogą więc nadal obciążać renderer.
+
+## Wspólny podgląd podczas przeciągania tokenu
+
+Od wersji 1.2.0 wciśnięcie i przeciągnięcie tokenu pokazuje kolorowe pierścienie wszystkim uczestnikom pokoju, którzy mają uruchomione rozszerzenie. Lokalnie i zdalnie rysunki korzystają z identycznej konfiguracji. Komunikaty Owlbear Broadcast przesyłają tylko parametry wyświetlenia; nie zapisują tymczasowych kształtów do sceny ani Room Metadata. Przy puszczeniu tokenu zasięgi znikają u wszystkich. Jeśli połączenie zostanie przerwane w trakcie przeciągania, cudzy podgląd znika awaryjnie po 90 sekundach.
