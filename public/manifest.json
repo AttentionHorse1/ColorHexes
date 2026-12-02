@@ -1,9 +1,9 @@
 {
   "name": "Hex Ranges",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "manifest_version": 1,
   "author": "Hex Ranges",
-  "description": "Tryb w narzędziu Measure pokazujący zasięgi ruchu, ataku i czarów na siatce hex, z własnymi kolorami.",
+  "description": "Tryb Measure: kolorowe zasięgi hex widoczne u wszystkich graczy podczas przesuwania tokenu.",
   "icon": "/ColorHexes/icon.svg",
   "background_url": "/ColorHexes/background.html"
 }
